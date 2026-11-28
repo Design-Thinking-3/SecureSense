@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Button, Spinner, Badge, Text, makeStyles, tokens } from "@fluentui/react-components";
 import {
+  Chat24Regular,
   CheckmarkCircle16Regular,
   ShieldCheckmark24Regular,
   Warning16Regular,
@@ -9,12 +10,28 @@ import {
 import { readCurrentEmail } from "../emailReader";
 
 const chatWidgetScriptId = "Microsoft_Omnichannel_LCWidget";
+const chatWidgetFrameId = `${chatWidgetScriptId}_Chat_Iframe_Window`;
+const chatWidgetLauncherSize = 150;
 
 interface Analysis {
   verdict: "safe" | "suspicious" | "malicious";
   confidence: number;
   reasons: string[];
   advice: string;
+}
+
+interface ChatWidgetSdk {
+  startChat: () => void;
+}
+
+interface ChatWidgetWindow extends Window {
+  Microsoft?: {
+    Omnichannel?: {
+      LiveChatWidget?: {
+        SDK?: ChatWidgetSdk;
+      };
+    };
+  };
 }
 
 const riskDescription: Record<Analysis["verdict"], string> = {
@@ -147,7 +164,7 @@ const useStyles = makeStyles({
   },
   adviceHeading: { color: tokens.colorBrandForeground1 },
   adviceText: { color: tokens.colorNeutralForeground1, lineHeight: "20px" },
-  analyseButton: { marginTop: "auto" },
+  chatButton: { alignSelf: "flex-end", marginTop: "auto" },
   readyAnalyseButton: { width: "100%" },
   loadingState: {
     position: "absolute",
@@ -174,10 +191,52 @@ const App: React.FC = () => {
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
   const [result, setResult] = React.useState<Analysis | null>(null);
+  const [chatReady, setChatReady] = React.useState(false);
+  const [chatError, setChatError] = React.useState("");
   const isReady = !loading && !error && !result;
 
   React.useEffect(() => {
-    if (document.getElementById(chatWidgetScriptId)) return undefined;
+    let widgetFrameObserver: MutationObserver | undefined;
+
+    const handleChatReady = () => {
+      setChatReady(true);
+      setChatError("");
+
+      const widgetFrame = document.getElementById(chatWidgetFrameId);
+      if (!(widgetFrame instanceof HTMLIFrameElement)) return;
+
+      widgetFrameObserver?.disconnect();
+      const updatePointerEvents = () => {
+        const { width, height } = widgetFrame.getBoundingClientRect();
+        const isExpanded = width > chatWidgetLauncherSize || height > chatWidgetLauncherSize;
+        const pointerEvents = isExpanded ? "auto" : "none";
+        const visibility = isExpanded ? "visible" : "hidden";
+        if (widgetFrame.style.pointerEvents !== pointerEvents) {
+          widgetFrame.style.pointerEvents = pointerEvents;
+        }
+        if (widgetFrame.style.visibility !== visibility) {
+          widgetFrame.style.visibility = visibility;
+        }
+      };
+
+      updatePointerEvents();
+      widgetFrameObserver = new MutationObserver(updatePointerEvents);
+      widgetFrameObserver.observe(widgetFrame, {
+        attributes: true,
+        attributeFilter: ["style"],
+      });
+    };
+    window.addEventListener("lcw:ready", handleChatReady);
+
+    const sdk = (window as ChatWidgetWindow).Microsoft?.Omnichannel?.LiveChatWidget?.SDK;
+    if (sdk) handleChatReady();
+
+    if (document.getElementById(chatWidgetScriptId)) {
+      return () => {
+        window.removeEventListener("lcw:ready", handleChatReady);
+        widgetFrameObserver?.disconnect();
+      };
+    }
 
     const script = document.createElement("script");
     script.id = chatWidgetScriptId;
@@ -191,15 +250,43 @@ const App: React.FC = () => {
       "https://m-03336418-251b-4f0d-acf9-98604e8fad08.au.omnichannelengagementhub.com"
     );
     script.setAttribute("data-widget-ui-version", "modern");
+    script.setAttribute("data-hide-chat-button", "true");
+    let fallbackUsed = false;
     script.onerror = () => {
-      script.onerror = null;
-      script.src =
-        "https://ocprodpublicocegs.blob.core.windows.net/livechatwidget/scripts/LiveChatBootstrapper.js";
+      if (!fallbackUsed) {
+        fallbackUsed = true;
+        script.src =
+          "https://ocprodpublicocegs.blob.core.windows.net/livechatwidget/scripts/LiveChatBootstrapper.js";
+        return;
+      }
+
+      setChatError("AI chat could not be loaded. Please try again later.");
     };
     document.body.appendChild(script);
 
-    return () => script.remove();
+    return () => {
+      window.removeEventListener("lcw:ready", handleChatReady);
+      widgetFrameObserver?.disconnect();
+      script.remove();
+    };
   }, []);
+
+  const openChat = () => {
+    const sdk = (window as ChatWidgetWindow).Microsoft?.Omnichannel?.LiveChatWidget?.SDK;
+    if (!sdk) {
+      setChatError("AI chat is not ready yet. Please try again.");
+      return;
+    }
+
+    setChatError("");
+    try {
+      sdk.startChat();
+    } catch (chatStartError) {
+      setChatError(
+        chatStartError instanceof Error ? chatStartError.message : String(chatStartError)
+      );
+    }
+  };
 
   const riskCardStyle = result
     ? {
@@ -404,8 +491,26 @@ const App: React.FC = () => {
               </>
             )}
 
+            {chatError && (
+              <Text className={styles.error} role="alert">
+                {chatError}
+              </Text>
+            )}
+
             <Button
-              className={`${styles.analyseButton} ${isReady ? styles.readyAnalyseButton : ""}`}
+              className={styles.chatButton}
+              appearance="subtle"
+              icon={<Chat24Regular />}
+              aria-label="Open AI chat"
+              title="Open AI chat"
+              disabled={!chatReady}
+              onClick={openChat}
+            >
+              AI chat
+            </Button>
+
+            <Button
+              className={isReady ? styles.readyAnalyseButton : undefined}
               appearance="primary"
               size={isReady ? "large" : "medium"}
               onClick={analyse}
